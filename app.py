@@ -11,7 +11,14 @@ db = SQLAlchemy(app)
 from models import User
 from security.hashing import hash_password, verify_password
 from security.rsa import generate_keys
-from security.keymanagement import pem_to_public_key, pem_to_private_key, decrypt_private_pem
+from security.keymanagement import (
+    private_key_to_pem,
+    public_key_to_pem,
+    pem_to_private_key,
+    pem_to_public_key,
+    encrypt_private_pem,
+    decrypt_private_pem,
+)
 
 import uuid
 from functools import wraps
@@ -176,6 +183,60 @@ def download(file_id):
     db.session.add(AuditLog(user_id=g.user.id, file_id=file_id, action="download"))
     db.session.commit()
     return send_file(io.BytesIO(plaintext), as_attachment=True, download_name=record.filename)
+
+@app.route("/files", methods=["GET"])
+@login_required
+def list_files():
+    rows = (
+        db.session.query(File, FileKey.role)
+        .join(FileKey, FileKey.file_id == File.id)
+        .filter(FileKey.user_id == g.user.id)
+        .order_by(File.id)
+        .all()
+    )
+    return jsonify(files=[
+        {"file_id": f.id, "filename": f.filename, "role": role, "created_at": f.created_at.isoformat()}
+        for f, role in rows
+    ])
+
+
+@app.route("/share/<int:file_id>", methods=["POST"])
+@login_required
+def share(file_id):
+    data = request.get_json(silent=True) or {}
+    password = data.get("password", "")
+    target_name = data.get("username", "").strip()
+
+    # only the owner can share
+    owner_key = FileKey.query.filter_by(file_id=file_id, user_id=g.user.id, role="owner").first()
+    if not owner_key:
+        return jsonify(error="file not found"), 404
+
+    recipient = User.query.filter_by(username=target_name).first()
+    if not recipient:
+        return jsonify(error="recipient not found"), 404
+    if recipient.id == g.user.id:
+        return jsonify(error="cannot share a file with yourself"), 400
+    if FileKey.query.filter_by(file_id=file_id, user_id=recipient.id).first():
+        return jsonify(error="already shared with this user"), 409
+
+    try:
+        private_pem = decrypt_private_pem(
+            bytes(g.user.encrypted_private_key), password, bytes(g.user.pbkdf2_salt)
+        )
+    except InvalidToken:
+        db.session.add(AuditLog(user_id=g.user.id, file_id=file_id, action="share_denied"))
+        db.session.commit()
+        return jsonify(error="wrong password"), 403
+
+    # unwrap the AES key with the owner's private key, re-wrap it for the recipient
+    aes_key = decrypt_aes_key(bytes(owner_key.wrapped_key), pem_to_private_key(private_pem))
+    wrapped = encrypt_aes_key(aes_key, pem_to_public_key(recipient.public_key.encode()))
+
+    db.session.add(FileKey(file_id=file_id, user_id=recipient.id, wrapped_key=wrapped, role="viewer"))
+    db.session.add(AuditLog(user_id=g.user.id, file_id=file_id, action=f"share:{recipient.username}"))
+    db.session.commit()
+    return jsonify(message=f"shared with {recipient.username}", role="viewer"), 201
 
 if __name__ == "__main__":
     app.run(debug=True)
