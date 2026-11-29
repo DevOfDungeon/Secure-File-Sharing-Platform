@@ -17,6 +17,16 @@ def decrypt_data(key, encrypted_data, aad):
     aesgcm = AESGCM(key)
     return aesgcm.decrypt(nonce, ct, aad.encode('utf-8'))
 
+def encrypt_bytes(data: bytes, filename: str):
+    key = AESGCM.generate_key(bit_length=256)
+    nonce = os.urandom(12)
+    ct = AESGCM(key).encrypt(nonce, data, filename.encode("utf-8"))
+    return key, nonce, ct
+
+
+def decrypt_bytes(key: bytes, nonce: bytes, ct: bytes, filename: str):
+    return AESGCM(key).decrypt(nonce, ct, filename.encode("utf-8"))
+
 if __name__ == "__main__":
     file_path = "example.txt"
     key, encrypted_data = encrypt_data(file_path)

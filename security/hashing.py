@@ -18,6 +18,9 @@ def sha256(file):
         file_content = f.read()
     return hlib.sha256(file_content).hexdigest()
 
+def sha256_bytes(data: bytes) -> str:
+    return hlib.sha256(data).hexdigest()
+
 if __name__ == "__main__":
     
     password = "123456"
