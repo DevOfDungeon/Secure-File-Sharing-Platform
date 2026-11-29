@@ -238,5 +238,49 @@ def share(file_id):
     db.session.commit()
     return jsonify(message=f"shared with {recipient.username}", role="viewer"), 201
 
+@app.route("/share/<int:file_id>/<username>", methods=["DELETE"])
+@login_required
+def revoke(file_id, username):
+    owner_key = FileKey.query.filter_by(file_id=file_id, user_id=g.user.id, role="owner").first()
+    if not owner_key:
+        return jsonify(error="file not found"), 404
+
+    target = User.query.filter_by(username=username).first()
+    if not target:
+        return jsonify(error="user not found"), 404
+    if target.id == g.user.id:
+        return jsonify(error="cannot revoke the owner's own access"), 400
+
+    key = FileKey.query.filter_by(file_id=file_id, user_id=target.id).first()
+    if not key:
+        return jsonify(error="file is not shared with this user"), 404
+
+    db.session.delete(key)
+    db.session.add(AuditLog(user_id=g.user.id, file_id=file_id, action=f"revoke:{target.username}"))
+    db.session.commit()
+    return jsonify(message=f"access revoked for {target.username}")
+
+
+@app.route("/audit/<int:file_id>", methods=["GET"])
+@login_required
+def audit(file_id):
+    owner_key = FileKey.query.filter_by(file_id=file_id, user_id=g.user.id, role="owner").first()
+    if not owner_key:
+        return jsonify(error="file not found"), 404
+
+    rows = (
+        db.session.query(AuditLog, User.username)
+        .join(User, User.id == AuditLog.user_id)
+        .filter(AuditLog.file_id == file_id)
+        .order_by(AuditLog.id)
+        .all()
+    )
+    return jsonify(events=[
+        {"user": name, "action": a.action, "timestamp": a.timestamp.isoformat()}
+        for a, name in rows
+    ])
+
+
+
 if __name__ == "__main__":
     app.run(debug=True)
