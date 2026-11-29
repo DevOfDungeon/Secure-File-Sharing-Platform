@@ -1,5 +1,5 @@
 from app import db
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 class User(db.Model):
@@ -14,7 +14,7 @@ class User(db.Model):
     
     pbkdf2_salt = db.Column(db.LargeBinary, nullable=False)
 
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 
 class File(db.Model):
@@ -30,7 +30,7 @@ class File(db.Model):
     storage_path = db.Column(db.Text, nullable=False)
     nonce = db.Column(db.LargeBinary, nullable=False)
     sha256_hash = db.Column(db.String(64), nullable=False)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 
 class FileKey(db.Model):
@@ -74,4 +74,4 @@ class AuditLog(db.Model):
         nullable=False
     )
     action = db.Column(db.String(100), nullable=False)
-    timestamp = db.Column(db.DateTime, default=datetime.utcnow)
+    timestamp = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
