@@ -11,12 +11,31 @@ db = SQLAlchemy(app)
 from models import User
 from security.hashing import hash_password, verify_password
 from security.rsa import generate_keys
-from security.keymanagement import (
-    private_key_to_pem,
-    public_key_to_pem,
-    encrypt_private_pem,
-)
-from security.auth import generate_token
+from security.keymanagement import pem_to_public_key, pem_to_private_key, decrypt_private_pem
+
+import uuid
+from functools import wraps
+from flask import g
+from werkzeug.utils import secure_filename
+from models import File, FileKey, AuditLog
+from security.auth import generate_token, verify_token
+from security.encryption import encrypt_bytes
+from security.hashing import sha256_bytes
+from security.rsa import encrypt_aes_key
+
+
+import io
+import hmac
+from flask import send_file
+from cryptography.fernet import InvalidToken
+from cryptography.exceptions import InvalidTag
+from security.encryption import decrypt_bytes
+from security.rsa import decrypt_aes_key
+
+
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024  # 16 MB upload cap
+STORAGE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "storage")
+os.makedirs(STORAGE_DIR, exist_ok=True)
 
 JWT_SECRET = os.getenv("JWT_SECRET")
 
@@ -61,6 +80,102 @@ def login():
         return jsonify(error="invalid credentials"), 401
 
     return jsonify(token=generate_token(user.id, JWT_SECRET))
+
+def login_required(f):
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        header = request.headers.get("Authorization", "")
+        if not header.startswith("Bearer "):
+            return jsonify(error="missing token"), 401
+        user_id = verify_token(header[7:], JWT_SECRET)
+        if user_id is None:
+            return jsonify(error="invalid or expired token"), 401
+        user = db.session.get(User, user_id)
+        if user is None:
+            return jsonify(error="user not found"), 401
+        g.user = user
+        return f(*args, **kwargs)
+    return wrapper
+
+
+@app.route("/upload", methods=["POST"])
+@login_required
+def upload():
+    uploaded = request.files.get("file")
+    if not uploaded or not uploaded.filename:
+        return jsonify(error="no file provided"), 400
+    filename = secure_filename(uploaded.filename)
+    if not filename:
+        return jsonify(error="invalid filename"), 400
+
+    data = uploaded.read()
+    aes_key, nonce, ciphertext = encrypt_bytes(data, filename)
+    wrapped_key = encrypt_aes_key(aes_key, pem_to_public_key(g.user.public_key.encode()))
+
+    storage_name = uuid.uuid4().hex + ".enc"
+    storage_path = os.path.join(STORAGE_DIR, storage_name)
+    with open(storage_path, "wb") as f:
+        f.write(ciphertext)
+
+    try:
+        record = File(
+            owner_id=g.user.id,
+            filename=filename,
+            storage_path=storage_name,
+            nonce=nonce,
+            sha256_hash=sha256_bytes(data),
+        )
+        db.session.add(record)
+        db.session.flush()  # assigns record.id
+        db.session.add(FileKey(file_id=record.id, user_id=g.user.id, wrapped_key=wrapped_key, role="owner"))
+        db.session.add(AuditLog(user_id=g.user.id, file_id=record.id, action="upload"))
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        os.remove(storage_path)
+        raise
+
+    return jsonify(message="uploaded", file_id=record.id, filename=filename, sha256=record.sha256_hash), 201
+@app.route("/download/<int:file_id>", methods=["POST"])
+@login_required
+def download(file_id):
+    data = request.get_json(silent=True) or {}
+    password = data.get("password", "")
+
+    # no key row for this user means no access; 404 so file existence isn't leaked
+    file_key = FileKey.query.filter_by(file_id=file_id, user_id=g.user.id).first()
+    record = db.session.get(File, file_id)
+    if not file_key or not record:
+        return jsonify(error="file not found"), 404
+
+    try:
+        private_pem = decrypt_private_pem(
+            bytes(g.user.encrypted_private_key), password, bytes(g.user.pbkdf2_salt)
+        )
+    except InvalidToken:
+        db.session.add(AuditLog(user_id=g.user.id, file_id=file_id, action="download_denied"))
+        db.session.commit()
+        return jsonify(error="wrong password"), 403
+
+    private_key = pem_to_private_key(private_pem)
+    aes_key = decrypt_aes_key(bytes(file_key.wrapped_key), private_key)
+
+    with open(os.path.join(STORAGE_DIR, record.storage_path), "rb") as f:
+        ciphertext = f.read()
+
+    try:
+        plaintext = decrypt_bytes(aes_key, bytes(record.nonce), ciphertext, record.filename)
+    except InvalidTag:
+        db.session.add(AuditLog(user_id=g.user.id, file_id=file_id, action="integrity_failure"))
+        db.session.commit()
+        return jsonify(error="file failed integrity check (tampered or corrupted)"), 422
+
+    if not hmac.compare_digest(sha256_bytes(plaintext), record.sha256_hash):
+        return jsonify(error="SHA-256 mismatch"), 422
+
+    db.session.add(AuditLog(user_id=g.user.id, file_id=file_id, action="download"))
+    db.session.commit()
+    return send_file(io.BytesIO(plaintext), as_attachment=True, download_name=record.filename)
 
 if __name__ == "__main__":
     app.run(debug=True)
