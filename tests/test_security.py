@@ -224,3 +224,44 @@ def test_audit_trail_records_full_lifecycle(client, users, upload, share, downlo
     download("bob", fid)
     client.delete(f"/share/{fid}/bob", headers=users["alice"]["headers"])
     assert audit_actions(fid) == ["upload", "share:bob", "download", "revoke:bob"]
+
+    # ---------- hardening ----------
+
+def test_delete_removes_ciphertext_and_all_access(appmod, client, users, upload, share, download):
+    fid = upload(content=b"delete me")
+    share("alice", fid, "bob")
+    from models import File
+    with appmod.app.app_context():
+        path = os.path.join(appmod.STORAGE_DIR, appmod.db.session.get(File, fid).storage_path)
+    assert os.path.exists(path)
+
+    assert client.delete(f"/files/{fid}", headers=users["alice"]["headers"]).status_code == 200
+    assert not os.path.exists(path)
+    assert download("alice", fid).status_code == 404
+    assert download("bob", fid).status_code == 404
+
+
+def test_non_owner_cannot_delete(client, users, upload, share, download):
+    fid = upload()
+    share("alice", fid, "bob")
+    assert client.delete(f"/files/{fid}", headers=users["bob"]["headers"]).status_code == 404
+    assert download("alice", fid).status_code == 200
+
+
+def test_cors_allows_only_listed_origins(client):
+    hdrs = {"Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type"}
+    ok = client.options("/login", headers={**hdrs, "Origin": "http://localhost:5173"})
+    assert ok.headers.get("Access-Control-Allow-Origin") == "http://localhost:5173"
+    bad = client.options("/login", headers={**hdrs, "Origin": "http://evil.example"})
+    assert "Access-Control-Allow-Origin" not in bad.headers
+
+
+def test_login_is_rate_limited(client, monkeypatch):
+    monkeypatch.setenv("LOGIN_LIMIT", "3 per minute")
+    codes = [
+        client.post("/login", json={"username": "alice", "password": "wrong-password"},
+                    environ_base={"REMOTE_ADDR": "10.9.9.9"}).status_code
+        for _ in range(6)
+    ]
+    assert codes[:3] == [401, 401, 401]
+    assert 429 in codes[3:]

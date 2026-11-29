@@ -7,6 +7,31 @@ app = Flask(__name__)
 app.config.from_object(config)
 db = SQLAlchemy(app)
 
+from flask_cors import CORS
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+
+CORS(
+    app,
+    origins=[o.strip() for o in os.getenv(
+        "CORS_ORIGINS", "http://localhost:3000,http://localhost:5173,http://127.0.0.1:5500"
+    ).split(",")],
+    expose_headers=["Content-Disposition"],  # lets the frontend read the download filename
+)
+
+limiter = Limiter(get_remote_address, app=app, storage_uri="memory://")
+
+# limits are read per request from env so tests (and production) can tune them
+LOGIN_LIMIT = lambda: os.getenv("LOGIN_LIMIT", "10 per minute")
+REGISTER_LIMIT = lambda: os.getenv("REGISTER_LIMIT", "5 per hour")
+PASSWORD_LIMIT = lambda: os.getenv("PASSWORD_LIMIT", "10 per minute")
+UPLOAD_LIMIT = lambda: os.getenv("UPLOAD_LIMIT", "30 per hour")
+
+@app.errorhandler(429)
+def too_many_requests(e):
+    return jsonify(error="too many requests, slow down"), 429
+
+
 # imported after db exists to avoid a circular import
 from models import User
 from security.hashing import hash_password, verify_password
@@ -51,6 +76,7 @@ def home():
     return "Secure File Sharing Platform is running!"
 
 @app.route("/register", methods=["POST"])
+@limiter.limit(REGISTER_LIMIT)
 def register():
     data = request.get_json(silent=True) or {}
     username = data.get("username", "").strip()
@@ -77,6 +103,7 @@ def register():
 
 
 @app.route("/login", methods=["POST"])
+@limiter.limit(LOGIN_LIMIT)
 def login():
     data = request.get_json(silent=True) or {}
     username = data.get("username", "")
@@ -107,6 +134,7 @@ def login_required(f):
 
 @app.route("/upload", methods=["POST"])
 @login_required
+@limiter.limit(UPLOAD_LIMIT)
 def upload():
     uploaded = request.files.get("file")
     if not uploaded or not uploaded.filename:
@@ -145,6 +173,7 @@ def upload():
     return jsonify(message="uploaded", file_id=record.id, filename=filename, sha256=record.sha256_hash), 201
 @app.route("/download/<int:file_id>", methods=["POST"])
 @login_required
+@limiter.limit(PASSWORD_LIMIT)
 def download(file_id):
     data = request.get_json(silent=True) or {}
     password = data.get("password", "")
@@ -202,6 +231,7 @@ def list_files():
 
 @app.route("/share/<int:file_id>", methods=["POST"])
 @login_required
+@limiter.limit(PASSWORD_LIMIT)
 def share(file_id):
     data = request.get_json(silent=True) or {}
     password = data.get("password", "")
@@ -282,5 +312,30 @@ def audit(file_id):
 
 
 
+@app.route("/files/<int:file_id>", methods=["DELETE"])
+@login_required
+def delete_file(file_id):
+    owner_key = FileKey.query.filter_by(file_id=file_id, user_id=g.user.id, role="owner").first()
+    record = db.session.get(File, file_id)
+    if not owner_key or not record:
+        return jsonify(error="file not found"), 404
+
+    path = os.path.join(STORAGE_DIR, record.storage_path) if record.storage_path else None
+
+    # destroying every wrapped key makes the data unrecoverable even if a copy of the blob survives
+    FileKey.query.filter_by(file_id=file_id).delete()
+    record.storage_path = ""
+    record.filename = "[deleted]"
+    db.session.add(AuditLog(user_id=g.user.id, file_id=file_id, action="delete"))
+    db.session.commit()
+
+    if path:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+    return jsonify(message="file deleted")
+
+
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(debug=os.getenv("FLASK_DEBUG") == "1")

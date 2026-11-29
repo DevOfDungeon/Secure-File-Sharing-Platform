@@ -15,6 +15,10 @@ TEST_URL = os.environ.get("TEST_DATABASE_URL") or _base.rsplit("/", 1)[0] + "/se
 os.environ["DATABASE_URL"] = TEST_URL
 os.environ["JWT_SECRET"] = "test-only-secret-" + "x" * 40
 
+os.environ["LOGIN_LIMIT"] = "1000 per minute"
+os.environ["REGISTER_LIMIT"] = "1000 per hour"
+os.environ["PASSWORD_LIMIT"] = "1000 per minute"
+
 PASSWORDS = {"alice": "alice-password-1", "bob": "bob-password-2", "carol": "carol-password-3"}
 
 
